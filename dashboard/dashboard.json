@@ -1,0 +1,55 @@
+{
+  "widgets": [
+    {
+      "type": "metric",
+      "x": 0, "y": 0, "width": 12, "height": 6,
+      "properties": {
+        "title": "Lambda Invocations",
+        "metrics": [["AWS/Lambda", "Invocations", "FunctionName", "RateGuardCheck"]],
+        "period": 60,
+        "stat": "Sum",
+        "region": "us-east-2",
+        "view": "timeSeries"
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12, "y": 0, "width": 12, "height": 6,
+      "properties": {
+        "title": "Lambda Errors",
+        "metrics": [["AWS/Lambda", "Errors", "FunctionName", "RateGuardCheck"]],
+        "period": 60,
+        "stat": "Sum",
+        "region": "us-east-2",
+        "view": "timeSeries"
+      }
+    },
+    {
+      "type": "metric",
+      "x": 0, "y": 6, "width": 12, "height": 6,
+      "properties": {
+        "title": "Lambda Duration (p50 / p95 / p99)",
+        "metrics": [
+          ["AWS/Lambda", "Duration", "FunctionName", "RateGuardCheck", {"stat": "p50"}],
+          ["AWS/Lambda", "Duration", "FunctionName", "RateGuardCheck", {"stat": "p95"}],
+          ["AWS/Lambda", "Duration", "FunctionName", "RateGuardCheck", {"stat": "p99"}]
+        ],
+        "period": 60,
+        "region": "us-east-2",
+        "view": "timeSeries"
+      }
+    },
+    {
+      "type": "metric",
+      "x": 12, "y": 6, "width": 12, "height": 6,
+      "properties": {
+        "title": "DynamoDB Consumed Write Units",
+        "metrics": [["AWS/DynamoDB", "ConsumedWriteCapacityUnits", "TableName", "RateGuard2"]],
+        "period": 60,
+        "stat": "Sum",
+        "region": "us-east-2",
+        "view": "timeSeries"
+      }
+    }
+  ]
+}

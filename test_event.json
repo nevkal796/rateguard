@@ -1,0 +1,3 @@
+{
+  "body": "{\"clientId\": \"user_123\", \"algorithm\": \"sliding_window\", \"limit\": 5, \"windowSeconds\": 60}"
+}
