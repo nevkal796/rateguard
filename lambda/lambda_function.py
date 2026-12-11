@@ -1,24 +1,39 @@
-import boto3
 import json
+import math
 import time
+
+import boto3
 
 dynamodb = boto3.resource('dynamodb', region_name='us-east-2')  # change region if needed
 table = dynamodb.Table('RateGuard2')  # match your table name
 
+MAX_LIMIT = 1_000_000
+MAX_WINDOW_SECONDS = 86_400
+MAX_CLIENT_ID_LENGTH = 256
+TOKEN_BUCKET_ATTEMPTS = 10
+
 
 def lambda_handler(event, context):
     try:
-        body = json.loads(event.get('body', '{}'))
+        body = json.loads(event.get('body') or '{}')
     except json.JSONDecodeError:
         return response(400, {'error': 'Invalid JSON body'})
+    if not isinstance(body, dict):
+        return response(400, {'error': 'Body must be a JSON object'})
 
     client_id = body.get('clientId')
     algorithm = body.get('algorithm', 'sliding_window')
-    limit = int(body.get('limit', 10))
-    window_seconds = int(body.get('windowSeconds', 60))
+    limit = body.get('limit', 10)
+    window_seconds = body.get('windowSeconds', 60)
 
-    if not client_id:
-        return response(400, {'error': 'clientId is required'})
+    if not isinstance(client_id, str) or not 0 < len(client_id) <= MAX_CLIENT_ID_LENGTH:
+        return response(400, {'error': 'clientId must be a non-empty string'})
+    if not is_whole_number(limit, MAX_LIMIT):
+        return response(400, {'error': f'limit must be an integer from 1 to {MAX_LIMIT}'})
+    if not is_whole_number(window_seconds, MAX_WINDOW_SECONDS):
+        return response(400, {
+            'error': f'windowSeconds must be an integer from 1 to {MAX_WINDOW_SECONDS}'
+        })
 
     if algorithm == 'sliding_window':
         allowed, current_count = sliding_window_check(client_id, limit, window_seconds)
@@ -27,98 +42,122 @@ def lambda_handler(event, context):
     else:
         return response(400, {'error': f'Unknown algorithm: {algorithm}'})
 
-    log('RATE_CHECK', {
-        'clientId': client_id,
-        'allowed': allowed,
-        'algorithm': algorithm,
-        'currentCount': current_count,
-        'limit': limit
-    })
-
-    return response(200, {
+    result = {
         'allowed': allowed,
         'clientId': client_id,
         'currentCount': current_count,
         'limit': limit,
         'algorithm': algorithm
-    })
+    }
+    log('RATE_CHECK', result)
+    return response(200, result)
+
+
+def is_whole_number(value, maximum):
+    # bool is a subclass of int, so rule it out explicitly
+    return isinstance(value, int) and not isinstance(value, bool) and 0 < value <= maximum
 
 
 def sliding_window_check(client_id, limit, window_seconds):
-    now = int(time.time())
-    window_bucket = now // window_seconds
-    window_key = f"{client_id}#{window_bucket}"
-    ttl = now + window_seconds * 2
+    """Sliding window counter.
 
-    try:
-        result = table.update_item(
-            Key={
-                'clientId': client_id,
-                'windowKey': window_key
-            },
-            UpdateExpression='ADD requestCount :inc SET #ttl = :ttl',
-            ExpressionAttributeNames={'#ttl': 'ttl'},
-            ExpressionAttributeValues={
-                ':inc': 1,
-                ':ttl': ttl,
-                ':limit': limit
-            },
-            ConditionExpression='attribute_not_exists(requestCount) OR requestCount < :limit',
-            ReturnValues='UPDATED_NEW'
-        )
-        count = int(result['Attributes']['requestCount'])
-        return True, count
+    Counts requests in fixed buckets, then estimates the last `window_seconds`
+    as the current bucket plus the share of the previous bucket that still
+    overlaps. The estimate assumes the previous requests were evenly spread.
+    """
+    now = time.time()
+    bucket = int(now // window_seconds)
+    previous_share = 1 - (now % window_seconds) / window_seconds
 
-    except dynamodb.meta.client.exceptions.ConditionalCheckFailedException:
-        item = table.get_item(
-            Key={'clientId': client_id, 'windowKey': window_key}
-        ).get('Item', {})
-        count = int(item.get('requestCount', limit))
-        return False, count
+    # The previous bucket no longer changes, so reading it separately is safe.
+    previous = read_item(client_id, f'{window_seconds}#{bucket - 1}')
+    carried = int(previous.get('requestCount', 0)) * previous_share
+
+    # How many requests the current bucket may hold
+    room = math.floor(limit - carried + 1e-9)
+    key = {'clientId': client_id, 'windowKey': f'{window_seconds}#{bucket}'}
+
+    if room > 0:
+        try:
+            result = table.update_item(
+                Key=key,
+                UpdateExpression='ADD requestCount :inc SET #ttl = :ttl',
+                ExpressionAttributeNames={'#ttl': 'ttl'},
+                ExpressionAttributeValues={
+                    ':inc': 1,
+                    ':ttl': (bucket + 2) * window_seconds,
+                    ':room': room
+                },
+                # DynamoDB checks and increments in one atomic step
+                ConditionExpression='attribute_not_exists(requestCount) OR requestCount < :room',
+                ReturnValues='UPDATED_NEW'
+            )
+            count = int(result['Attributes']['requestCount'])
+            return True, min(limit, math.ceil(carried) + count)
+        except conditional_check_failed():
+            pass
+
+    return False, limit
 
 
 def token_bucket_check(client_id, limit, window_seconds):
-    now = int(time.time())
-    refill_rate = limit / window_seconds
-    window_key = f"{client_id}#bucket"
+    """Token bucket that holds `limit` tokens and refills over `window_seconds`.
 
-    item = table.get_item(
-        Key={'clientId': client_id, 'windowKey': window_key}
-    ).get('Item')
+    Each write only succeeds if nobody else has written since our read
+    (optimistic locking). If someone has, read again and retry.
+    """
+    window_key = f'bucket#{window_seconds}'
 
-    if not item:
-        tokens = limit - 1
-        table.put_item(Item={
+    for _ in range(TOKEN_BUCKET_ATTEMPTS):
+        now = time.time()
+        item = read_item(client_id, window_key)
+
+        if item:
+            elapsed = max(0.0, now - float(item['lastRefill']))
+            tokens = min(limit, float(item['tokens']) + elapsed * limit / window_seconds)
+        else:
+            tokens = limit
+
+        if tokens < 1:
+            return False, limit
+        tokens -= 1
+
+        version = int(item.get('version', 0))
+        new_item = {
             'clientId': client_id,
             'windowKey': window_key,
             'tokens': str(tokens),
             'lastRefill': str(now),
-            'ttl': now + window_seconds * 10
-        })
-        return True, 1
-
-    last_refill = float(item['lastRefill'])
-    tokens = float(item['tokens'])
-
-    elapsed = now - last_refill
-    tokens = min(limit, tokens + elapsed * refill_rate)
-
-    if tokens >= 1:
-        tokens -= 1
-        table.update_item(
-            Key={'clientId': client_id, 'windowKey': window_key},
-            UpdateExpression='SET tokens = :t, lastRefill = :r, #ttl = :ttl',
-            ExpressionAttributeNames={'#ttl': 'ttl'},
-            ExpressionAttributeValues={
-                ':t': str(tokens),
-                ':r': str(now),
-                ':ttl': now + window_seconds * 10
+            'version': version + 1,
+            'ttl': int(now) + window_seconds * 10
+        }
+        condition = {'ConditionExpression': 'attribute_not_exists(clientId)'}
+        if item:
+            condition = {
+                'ConditionExpression': '#v = :seen',
+                'ExpressionAttributeNames': {'#v': 'version'},
+                'ExpressionAttributeValues': {':seen': version}
             }
-        )
-        used = limit - tokens
-        return True, int(used)
-    else:
-        return False, limit
+
+        try:
+            table.put_item(Item=new_item, **condition)
+            return True, limit - math.floor(tokens)
+        except conditional_check_failed():
+            continue
+
+    # Too much contention to get a clean write: reject rather than over-admit
+    return False, limit
+
+
+def read_item(client_id, window_key):
+    return table.get_item(
+        Key={'clientId': client_id, 'windowKey': window_key},
+        ConsistentRead=True
+    ).get('Item', {})
+
+
+def conditional_check_failed():
+    return table.meta.client.exceptions.ConditionalCheckFailedException
 
 
 def log(event_type, data):
